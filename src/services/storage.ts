@@ -112,18 +112,97 @@ export const StorageService = {
     const schoolId = config.schoolId || 'school_01';
     const client = getSupabaseClient(schoolId);
 
+    const normalizeAr = (str: string) =>
+      (str || '')
+        .trim()
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي')
+        .replace(/^(الصف|صف)\s+/g, '')
+        .replace(/(^|\s)ال/g, '$1')
+        .replace(/\s+/g, '');
+
+    const stdGrade = (g: string) => {
+      const s = (g || '').trim().replace(/^(الصف|صف)\s+/g, '').trim();
+      const lower = s.replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+      let base = 'الأول';
+      if (lower.includes('سادس') || lower.includes('6') || lower.includes('٦')) base = 'السادس';
+      else if (lower.includes('خامس') || lower.includes('5') || lower.includes('٥')) base = 'الخامس';
+      else if (lower.includes('رابع') || lower.includes('4') || lower.includes('٤')) base = 'الرابع';
+      else if (lower.includes('ثالث') || lower.includes('3') || lower.includes('٣')) base = 'الثالث';
+      else if (lower.includes('ثاني') || lower.includes('2') || lower.includes('٢')) base = 'الثاني';
+      else if (lower.includes('اول') || lower.includes('1') || lower.includes('١')) base = 'الأول';
+
+      let branch = '';
+      if (lower.includes('احيائي')) branch = 'الأحيائي';
+      else if (lower.includes('تطبيقي')) branch = 'التطبيقي';
+      else if (lower.includes('علمي')) branch = 'العلمي';
+      else if (lower.includes('ادبي')) branch = 'الأدبي';
+      else if (lower.includes('مهني')) branch = 'المهني';
+      else if (lower.includes('صناعي')) branch = 'الصناعي';
+      else if (lower.includes('تجاري')) branch = 'التجاري';
+      else if (lower.includes('اعدادي') || lower.includes('ثانوي')) branch = 'الإعدادي';
+      else if (lower.includes('ابتدائي')) branch = 'الابتدائي';
+      else if (lower.includes('متوسط') || base === 'الأول' || base === 'الثاني' || base === 'الثالث') branch = 'المتوسط';
+      else if (base === 'الرابع' || base === 'الخامس' || base === 'السادس') branch = 'الإعدادي';
+      return branch ? `${base} ${branch}` : `${base} المتوسط`;
+    };
+
+    const stdSection = (sec: string) => {
+      let clean = (sec || '').trim()
+        .replace(/^[\[\(\{\<"'\s]+|[\]\)\}\>"'\s]+$/g, '')
+        .replace(/^(شعبة|الشعبة|ش|الفرع|فرع|رمز|مجموعة)\s*[:\-\/\\]?\s*/i, '')
+        .trim();
+      const l = clean.toLowerCase();
+      if (clean === 'ا' || clean === 'أ' || clean === 'إ' || clean === 'آ' || l === 'a' || l === '1' || clean === '١') return 'أ';
+      if (clean === 'ب' || l === 'b' || l === '2' || clean === '٢') return 'ب';
+      if (clean === 'ج' || l === 'c' || l === '3' || clean === '٣') return 'ج';
+      if (clean === 'د' || l === 'd' || l === '4' || clean === '٤') return 'د';
+      if (clean === 'ه' || clean === 'هـ' || l === 'e' || l === '5' || clean === '٥') return 'هـ';
+      if (clean === 'و' || l === 'f' || l === '6' || clean === '٦') return 'و';
+      if (clean === 'ز' || l === 'z' || l === '7' || clean === '٧') return 'ز';
+      if (clean === 'ح' || l === 'h' || l === '8' || clean === '٨') return 'ح';
+      if (clean === 'ط' || l === '9' || clean === '٩') return 'ط';
+      if (clean === 'ي' || l === '10' || clean === '١٠') return 'ي';
+      return clean || 'أ';
+    };
+
     try {
-      // 1. Fetch Students from cloud for this class
-      const { data: cloudStudents, error: stdError } = await client
-        .from('students')
-        .select('*')
-        .eq('school_id', schoolId)
-        .eq('current_grade', grade)
-        .eq('section', section);
+      // 1. Fetch ALL students for this school paginated (bypasses Supabase 1,000-row cap)
+      const PAGE_SIZE = 1000;
+      const allSchoolStudents: any[] = [];
+      let from = 0;
+      while (true) {
+        const { data: page, error: stdError } = await client
+          .from('students')
+          .select('*')
+          .eq('school_id', schoolId)
+          .order('record_number', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
 
-      if (stdError) throw stdError;
+        if (stdError) throw stdError;
+        if (!page || page.length === 0) break;
+        allSchoolStudents.push(...page);
+        if (page.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+      }
 
-      if (!cloudStudents || cloudStudents.length === 0) {
+      const targetGradeStd = stdGrade(grade);
+      const targetSecStd = stdSection(section);
+
+      const seenRecs = new Set<string>();
+      const cloudStudents = allSchoolStudents.filter(cs => {
+        if (stdGrade(cs.current_grade || '') !== targetGradeStd) return false;
+        if (stdSection(cs.section || '') !== targetSecStd) return false;
+        const rec = String(cs.record_number || '').trim();
+        const key = rec ? `REC:${rec}` : `ID:${cs.id || normalizeAr(cs.full_name || '')}`;
+        if (seenRecs.has(key)) return false;
+        seenRecs.add(key);
+        return true;
+      });
+
+      if (cloudStudents.length === 0) {
         return { success: false, count: 0, message: 'لم يتم العثور على طلاب مسجلين في السحابة لهذه الشعبة.' };
       }
 
@@ -132,39 +211,52 @@ export const StorageService = {
         .from('grades')
         .select('*')
         .eq('school_id', schoolId)
-        .eq('grade', grade)
-        .eq('section', section)
+        .eq('grade', targetGradeStd)
+        .eq('section', targetSecStd)
         .eq('subject', subject);
 
       const gradesMap = new Map<string, any>();
       if (cloudGrades) {
-        cloudGrades.forEach(g => gradesMap.set(g.student_record_number, g.marks));
+        cloudGrades.forEach(g => gradesMap.set(String(g.student_record_number || '').trim(), g.marks));
       }
 
-      // 3. Map into local students list
-      const mappedStudents: Student[] = cloudStudents.map(cs => {
-        const existingMark = gradesMap.get(cs.record_number);
-        const marks = existingMark ? calculateTotals(existingMark, subject) : calculateTotals({
-          m1Daily: [0, 0, 0, 0], m1Written: 0, m1MonthAvg: 0,
-          m2Daily: [0, 0, 0, 0], m2Written: 0, m2MonthAvg: 0,
-          firstTermAvg: 0, midtermOral: [0], midtermScore: 0, midtermTotal: 0, midtermFinalGrade: 0,
-          m3Daily: [0, 0, 0, 0], m3Written: 0, m3MonthAvg: 0,
-          m4Daily: [0, 0, 0, 0], m4Written: 0, m4MonthAvg: 0,
-          secondTermAvg: 0, annualPursuit: 0, finalOral: [0], finalWrittenD1: 0,
-          finalExamTotal: 0
-        }, subject);
-
-        return {
-          id: `std_${cs.record_number}_${subject}`,
-          recordNumber: cs.record_number,
-          fullName: cs.full_name || `${cs.first_name} ${cs.second_name || ''} ${cs.third_name || ''}`.trim(),
-          currentGrade: grade,
-          section: section,
-          subject: subject,
-          marks: marks,
-          status: cs.status || 'مستمر'
-        };
+      const existingClassStudents = this.getStudents(grade, section, subject);
+      const localMarksByRec = new Map<string, any>();
+      existingClassStudents.forEach(s => {
+        if (s.recordNumber) localMarksByRec.set(String(s.recordNumber).trim(), s.marks);
       });
+
+      // 3. Map into local students list (1-to-1 with Desktop, preserving local marks)
+      const mappedStudents: Student[] = cloudStudents
+        .map(cs => {
+          const rec = String(cs.record_number || '').trim();
+          const existingMark = gradesMap.get(rec) || localMarksByRec.get(rec);
+          const marks = existingMark ? calculateTotals(existingMark, subject) : calculateTotals({
+            m1Daily: [0, 0, 0, 0], m1Written: 0, m1MonthAvg: 0,
+            m2Daily: [0, 0, 0, 0], m2Written: 0, m2MonthAvg: 0,
+            firstTermAvg: 0, midtermOral: [0], midtermScore: 0, midtermTotal: 0, midtermFinalGrade: 0,
+            m3Daily: [0, 0, 0, 0], m3Written: 0, m3MonthAvg: 0,
+            m4Daily: [0, 0, 0, 0], m4Written: 0, m4MonthAvg: 0,
+            secondTermAvg: 0, annualPursuit: 0, finalOral: [0], finalWrittenD1: 0,
+            finalExamTotal: 0
+          }, subject);
+
+          const partsName = [cs.first_name, cs.second_name, cs.third_name, cs.fourth_name].filter(Boolean).join(' ').trim();
+          const storedFull = (cs.full_name || '').trim();
+          const fullName = (partsName.split(/\s+/).length > storedFull.split(/\s+/).length ? partsName : storedFull) || partsName || 'طالب';
+
+          return {
+            id: `std_${rec}_${subject}`,
+            recordNumber: rec,
+            fullName,
+            currentGrade: grade,
+            section: section,
+            subject: subject,
+            marks: marks,
+            status: cs.status || 'مستمر'
+          };
+        })
+        .sort((a, b) => a.fullName.localeCompare(b.fullName, 'ar'));
 
       // Merge with local storage
       const existingAll = this.getStudents();
